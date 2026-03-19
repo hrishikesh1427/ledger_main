@@ -8,12 +8,15 @@ class QdrantRetriever:
         self.client_id = client_id
         self.top_k = top_k
 
-    def retrieve(self, query: str) -> list[dict]:
+    def retrieve(
+        self, query: str, source_type: str | None = None
+    ) -> list[dict]:
         query_vector = get_query_embedding(query)
         results = search_vectors(
             query_vector=query_vector,
             org_id=self.org_id,
             client_id=self.client_id,
+            source_type=source_type,
             limit=self.top_k,
         )
         return results

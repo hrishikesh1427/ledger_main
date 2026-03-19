@@ -75,6 +75,7 @@ def search_vectors(
     query_vector: list[float],
     org_id: str,
     client_id: str | None = None,
+    source_type: str | None = None,
     limit: int = 10,
 ) -> list[dict]:
     client = get_qdrant_client()
@@ -82,6 +83,8 @@ def search_vectors(
     conditions = [FieldCondition(key="org_id", match=MatchValue(value=org_id))]
     if client_id:
         conditions.append(FieldCondition(key="client_id", match=MatchValue(value=client_id)))
+    if source_type:
+        conditions.append(FieldCondition(key="source_type", match=MatchValue(value=source_type)))
 
     results = client.search(
         collection_name=settings.qdrant_collection,

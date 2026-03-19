@@ -1,86 +1,105 @@
-from typing import TypedDict
+import logging
+from typing import Annotated
 
-from app.rag.prompts import QUERY_TEMPLATE, SYSTEM_PROMPT
+from typing_extensions import TypedDict
 
+from langgraph.graph import END, StateGraph
+from langgraph.graph.message import add_messages
+from langgraph.prebuilt import ToolNode, tools_condition
 
-class RAGState(TypedDict):
-    question: str
-    org_id: str
-    client_id: str | None
-    parsed_query: str
-    context: list[dict]
-    answer: str
-    sources: list[dict]
+from app.rag.prompts import AGENT_SYSTEM_PROMPT
 
+logger = logging.getLogger(__name__)
 
-def parse_node(state: RAGState) -> dict:
-    """Parse and refine the user's query."""
-    return {"parsed_query": state["question"]}
+MAX_AGENT_ITERATIONS = 10
 
 
-def retrieve_node(state: RAGState) -> dict:
-    """Retrieve relevant documents from vector store."""
-    from app.rag.retriever import QdrantRetriever
-
-    retriever = QdrantRetriever(
-        org_id=state["org_id"],
-        client_id=state.get("client_id"),
-    )
-    results = retriever.retrieve(state["parsed_query"])
-
-    context = []
-    sources = []
-    for r in results:
-        payload = r["payload"]
-        context.append(payload)
-        sources.append({
-            "text": payload.get("text", ""),
-            "source_type": payload.get("source_type"),
-            "channel": payload.get("channel"),
-            "author": payload.get("author"),
-            "score": r["score"],
-        })
-
-    return {"context": context, "sources": sources}
+class AgenticRAGState(TypedDict):
+    """State for the agentic RAG graph."""
+    messages: Annotated[list, add_messages]
 
 
-def synthesize_node(state: RAGState) -> dict:
-    """Generate answer from retrieved context using LLM."""
-    context_text = "\n\n".join(
-        f"[{c.get('source_type', 'unknown')} - #{c.get('channel', 'unknown')}] "
-        f"({c.get('author', 'unknown')}): {c.get('text', '')}"
-        for c in state["context"]
-    )
+def build_rag_graph(org_id: str, client_id: str | None = None):
+    """Build an agentic RAG graph with tool-calling LLM.
 
-    if not context_text.strip():
-        return {
-            "answer": "I don't have enough information to answer that question. "
-            "Please make sure relevant data sources are connected and synced."
-        }
+    The LLM decides what to search for, reads results, and iterates
+    until it has enough context to answer the question.
 
-    prompt = f"{SYSTEM_PROMPT}\n\n{QUERY_TEMPLATE.format(context=context_text, question=state['question'])}"
+    Graph structure:
+        agent → (tool call?) → tools → agent → ... → END
+    """
+    from app.rag.tools import create_rag_tools
+    from app.rag.llm import get_llm_with_tools
 
-    from app.rag.llm import get_llm
+    tools = create_rag_tools(org_id, client_id)
+    llm_with_tools = get_llm_with_tools(tools)
 
-    llm = get_llm()
-    answer = llm.invoke(prompt)
+    def agent_node(state: AgenticRAGState) -> dict:
+        """Invoke the LLM with current messages. It either calls a tool or gives a final answer."""
+        response = llm_with_tools.invoke(state["messages"])
+        return {"messages": [response]}
 
-    return {"answer": answer}
+    # Build the graph
+    graph = StateGraph(AgenticRAGState)
 
+    # Add nodes
+    graph.add_node("agent", agent_node)
+    graph.add_node("tools", ToolNode(tools))
 
-def build_rag_graph():
-    """Build the RAG graph lazily to avoid importing langgraph at startup."""
-    from langgraph.graph import END, StateGraph
+    # Set entry point
+    graph.set_entry_point("agent")
 
-    graph = StateGraph(RAGState)
+    # Conditional edge: if agent called a tool → go to tools node, else → END
+    graph.add_conditional_edges("agent", tools_condition)
 
-    graph.add_node("parse", parse_node)
-    graph.add_node("retrieve", retrieve_node)
-    graph.add_node("synthesize", synthesize_node)
-
-    graph.set_entry_point("parse")
-    graph.add_edge("parse", "retrieve")
-    graph.add_edge("retrieve", "synthesize")
-    graph.add_edge("synthesize", END)
+    # After tools execute, go back to agent to reason about results
+    graph.add_edge("tools", "agent")
 
     return graph.compile()
+
+
+def extract_sources_from_messages(messages: list) -> list[dict]:
+    """Extract source references from tool call results in the message history."""
+    sources = []
+    seen = set()
+
+    for msg in messages:
+        # Tool messages contain search results
+        if hasattr(msg, "type") and msg.type == "tool":
+            content = msg.content if isinstance(msg.content, str) else str(msg.content)
+            # Parse result blocks
+            for block in content.split("---"):
+                block = block.strip()
+                if not block or block == "No results found.":
+                    continue
+                # Extract metadata from result header
+                if "[Result" in block:
+                    lines = block.split("\n")
+                    header = lines[0] if lines else ""
+                    # Parse: [Result N | source | channel | by author | score: X.XXX]
+                    parts = header.replace("[", "").replace("]", "").split("|")
+                    if len(parts) >= 4:
+                        source_type = parts[1].strip()
+                        channel = parts[2].strip()
+                        author_part = parts[3].strip()
+                        author = author_part.replace("by ", "") if author_part.startswith("by ") else author_part
+
+                        # Get text (everything after header lines)
+                        text_lines = []
+                        for line in lines[1:]:
+                            if line.startswith("Title:") or line.startswith("Document ID:"):
+                                continue
+                            text_lines.append(line)
+                        text = "\n".join(text_lines).strip()
+
+                        key = f"{source_type}:{channel}:{text[:50]}"
+                        if key not in seen:
+                            seen.add(key)
+                            sources.append({
+                                "source_type": source_type,
+                                "channel": channel,
+                                "author": author,
+                                "text": text[:200],
+                            })
+
+    return sources
