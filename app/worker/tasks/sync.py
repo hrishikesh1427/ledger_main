@@ -14,12 +14,33 @@ def periodic_sync(org_id: str, integration_id: str):
 
 
 async def _periodic_sync(org_id: str, integration_id: str):
+    from sqlalchemy import select
+
     from app.db.session import SessionFactory
-    from app.integrations.slack.sync import SlackSync
+    from app.models.integration import Integration
 
     async with SessionFactory() as db:
-        sync = SlackSync(db)
-        await sync.sync_recent(uuid.UUID(org_id), uuid.UUID(integration_id))
+        # Look up provider to dispatch correctly
+        result = await db.execute(
+            select(Integration).where(Integration.id == uuid.UUID(integration_id))
+        )
+        integration = result.scalar_one_or_none()
+        if not integration:
+            logger.warning(f"Integration {integration_id} not found, skipping sync")
+            return
+
+        if integration.provider == "slack":
+            from app.integrations.slack.sync import SlackSync
+
+            sync = SlackSync(db)
+            await sync.sync_recent(uuid.UUID(org_id), uuid.UUID(integration_id))
+        elif integration.provider == "gmail":
+            from app.integrations.gmail.sync import GmailSync
+
+            sync = GmailSync(db)
+            await sync.sync_recent(uuid.UUID(org_id), uuid.UUID(integration_id))
+        else:
+            logger.warning(f"Unknown provider: {integration.provider}")
 
 
 @celery_app.task(name="app.worker.tasks.sync.sync_all_active", queue="sync")

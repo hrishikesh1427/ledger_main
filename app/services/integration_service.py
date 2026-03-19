@@ -88,6 +88,65 @@ async def connect_slack(
     return integration
 
 
+async def connect_gmail(
+    db: AsyncSession, org_id: uuid.UUID, oauth_response: dict
+) -> Integration:
+    access_token = oauth_response.get("access_token")
+    refresh_token = oauth_response.get("refresh_token")
+
+    # Get user email as external_id
+    external_id = None
+    try:
+        import httpx
+
+        async with httpx.AsyncClient() as client:
+            resp = await client.get(
+                "https://www.googleapis.com/oauth2/v2/userinfo",
+                headers={"Authorization": f"Bearer {access_token}"},
+            )
+            if resp.status_code == 200:
+                external_id = resp.json().get("email")
+    except Exception:
+        pass
+
+    # Check if already connected
+    result = await db.execute(
+        select(Integration).where(
+            Integration.org_id == org_id,
+            Integration.provider == "gmail",
+        )
+    )
+    existing = result.scalar_one_or_none()
+    if existing:
+        existing.credentials = encrypt_credentials({
+            "access_token": access_token,
+            "refresh_token": refresh_token,
+        })
+        existing.status = "active"
+        existing.error_message = None
+        if external_id:
+            existing.external_id = external_id
+        await db.commit()
+        await db.refresh(existing)
+        return existing
+
+    integration = Integration(
+        org_id=org_id,
+        provider="gmail",
+        status="active",
+        credentials=encrypt_credentials({
+            "access_token": access_token,
+            "refresh_token": refresh_token,
+        }),
+        config={"labels": []},
+        external_id=external_id,
+    )
+    db.add(integration)
+    await db.commit()
+    await db.refresh(integration)
+    return integration
+
+
 async def disconnect_integration(
     db: AsyncSession, org_id: uuid.UUID, integration_id: uuid.UUID
 ) -> None:

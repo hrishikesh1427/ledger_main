@@ -30,6 +30,9 @@ class Settings(BaseSettings):
     slack_signing_secret: str = ""
     slack_redirect_uri: str = "http://localhost:8000/api/integrations/slack/callback"
 
+    # Gmail (reuses google_client_id and google_client_secret)
+    gmail_redirect_uri: str = "http://localhost:8000/api/integrations/gmail/callback"
+
     # HuggingFace
     huggingface_api_key: str = ""
     huggingface_model_id: str = "mistralai/Mistral-7B-Instruct-v0.3"

@@ -1,7 +1,9 @@
 from app.integrations.slack.normalizer import normalize_slack_message
+from app.integrations.gmail.normalizer import normalize_gmail_message
 
 NORMALIZERS = {
     "slack": normalize_slack_message,
+    "gmail": normalize_gmail_message,
 }
 
 
